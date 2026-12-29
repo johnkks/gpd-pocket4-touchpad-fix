@@ -22,6 +22,8 @@ namespace GpdTouchpadFix
         private const int DragCancelThresholdPx = 3;
         // Threshold (in screen pixels) before holding physical middle button converts into left-drag
         private const int MiddleDragStartThresholdPx = 4;
+        // Safety cap (ms) while holding back moves waiting for injected L_UP
+        private const int WaitInjectedLUpTimeoutMs = 80;
 
         // Win32 constants
         private const int WM_INPUT = 0x00FF;
@@ -177,12 +179,18 @@ namespace GpdTouchpadFix
         private IntPtr _hook = IntPtr.Zero;
         private LowLevelMouseProc _hookProc;
         private bool _hotkeyRegistered;
+        private System.Windows.Forms.Timer _watchdogTimer;
+
+        // Health tracking for hook watchdog
+        private long _lastRealRawTicks;
+        private long _lastHookTicks;
+        private int _hookReloadCount;
 
         // Feature toggles
         private bool _blockDragEnabled = true;
         private bool _midDragEnabled = true;
 
-        // Device tracking
+        // Device tracking (only updated by real hardware Raw Input, never injected hDevice == 0)
         private bool _lastActiveDeviceIsGpd = true;
 
         // Left-button drag-lock suppression state
@@ -190,6 +198,8 @@ namespace GpdTouchpadFix
         private bool _lDownIsGpd;
         private int _lDownX;
         private int _lDownY;
+        private bool _waitingForInjectedLUp;
+        private int _waitingLUpTick;
         private bool _suppressNextPhysicalLUp;
         private int _blockedCount;
 
@@ -218,6 +228,13 @@ namespace GpdTouchpadFix
             _iconPaused = CreateTrayIcon(Color.FromArgb(149, 165, 166));
 
             SetupTray();
+
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+
+            _watchdogTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            _watchdogTimer.Tick += OnWatchdogTick;
+            _watchdogTimer.Start();
         }
 
         private static Icon CreateTrayIcon(Color fill)
@@ -286,6 +303,13 @@ namespace GpdTouchpadFix
                 UpdateUi();
             };
 
+            var menuReload = new ToolStripMenuItem("重新加载监听钩子");
+            menuReload.Click += (s, e) =>
+            {
+                ReinstallHooksAndResetState();
+                UpdateUi();
+            };
+
             _menuStats = new ToolStripMenuItem("已拦截误拖动：0 次") { Enabled = false };
 
             var menuExit = new ToolStripMenuItem("退出");
@@ -295,6 +319,7 @@ namespace GpdTouchpadFix
             menu.Items.Add(_menuToggleMidDrag);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_menuAutostart);
+            menu.Items.Add(menuReload);
             menu.Items.Add(_menuStats);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(menuExit);
@@ -315,8 +340,7 @@ namespace GpdTouchpadFix
         private void ToggleBlockEnabled()
         {
             _blockDragEnabled = !_blockDragEnabled;
-            _lDownActive = false;
-            _suppressNextPhysicalLUp = false;
+            ResetTransientState();
             UpdateUi();
             _trayIcon.ShowBalloonTip(
                 1200,
@@ -325,16 +349,31 @@ namespace GpdTouchpadFix
                 ToolTipIcon.Info);
         }
 
+        private void ResetTransientState()
+        {
+            _lDownActive = false;
+            _waitingForInjectedLUp = false;
+            _suppressNextPhysicalLUp = false;
+            _midPending = false;
+            if (_midDragging)
+            {
+                _midDragging = false;
+                SendMouseFlag(MOUSEEVENTF_LEFTUP);
+            }
+        }
+
         private void UpdateUi()
         {
             _menuToggleBlock.Checked = _blockDragEnabled;
             _menuToggleMidDrag.Checked = _midDragEnabled;
             _menuAutostart.Checked = IsAutostartEnabled();
-            _menuStats.Text = string.Format("已拦截误拖动：{0} 次", _blockedCount);
+            _menuStats.Text = _hookReloadCount > 0
+                ? string.Format("已拦截误拖动：{0} 次 (自动重载 {1} 次)", _blockedCount, _hookReloadCount)
+                : string.Format("已拦截误拖动：{0} 次", _blockedCount);
             _trayIcon.Icon = _blockDragEnabled ? _iconActive : _iconPaused;
             _trayIcon.Text = _blockDragEnabled
-                ? "GPD 触控板防误拖：运行中"
-                : "GPD 触控板防误拖：已暂停";
+                ? "GPD 触控板防误拖 v1.1：运行中"
+                : "GPD 触控板防误拖 v1.1：已暂停";
         }
 
         private static bool IsAutostartEnabled()
@@ -377,29 +416,92 @@ namespace GpdTouchpadFix
             }
         }
 
-        protected override void OnHandleCreated(EventArgs e)
+        private void RegisterRawMouse()
         {
-            base.OnHandleCreated(e);
-
             var rid = new RAWINPUTDEVICE[1];
             rid[0].usUsagePage = 0x01;
             rid[0].usUsage = 0x02;
             rid[0].dwFlags = RIDEV_INPUTSINK;
             rid[0].hwndTarget = Handle;
             RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+        }
 
+        private void InstallMouseHook()
+        {
+            if (_hook != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_hook);
+                _hook = IntPtr.Zero;
+            }
             _hookProc = HookCallback;
             using (var cur = Process.GetCurrentProcess())
             using (var mod = cur.MainModule)
             {
                 _hook = SetWindowsHookEx(WH_MOUSE_LL, _hookProc, GetModuleHandle(mod.ModuleName), 0);
             }
+        }
 
+        private void ReinstallHooksAndResetState()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            _deviceIsGpd.Clear();
+            ResetTransientState();
+            RegisterRawMouse();
+            InstallMouseHook();
+            _lastRealRawTicks = 0;
+            _lastHookTicks = Stopwatch.GetTimestamp();
+            _hookReloadCount++;
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                BeginInvoke(new Action(ReinstallHooksAndResetState));
+            }
+        }
+
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect)
+            {
+                BeginInvoke(new Action(ReinstallHooksAndResetState));
+            }
+        }
+
+        private void OnWatchdogTick(object sender, EventArgs e)
+        {
+            // If real hardware Raw Input arrived more than 1s after the last WH_MOUSE_LL callback,
+            // Windows may have silently detached the low-level hook. Reinstall it automatically.
+            if (_lastRealRawTicks > 0 && _lastRealRawTicks > _lastHookTicks)
+            {
+                long deltaMs = (_lastRealRawTicks - _lastHookTicks) * 1000 / Stopwatch.Frequency;
+                if (deltaMs > 1000)
+                {
+                    ReinstallHooksAndResetState();
+                }
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            RegisterRawMouse();
+            InstallMouseHook();
             _hotkeyRegistered = RegisterHotKey(Handle, HOTKEY_ID_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_T);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+
+            if (_watchdogTimer != null)
+            {
+                _watchdogTimer.Stop();
+                _watchdogTimer.Dispose();
+                _watchdogTimer = null;
+            }
             if (_midDragging)
             {
                 _midDragging = false;
@@ -474,19 +576,24 @@ namespace GpdTouchpadFix
         {
             if (nCode >= 0)
             {
+                _lastHookTicks = Stopwatch.GetTimestamp();
                 var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                int msg = wParam.ToInt32();
 
-                // Never interfere with events injected by ourselves
+                // Events injected by ourselves: let them pass through, and clear move-barrier on our L_UP
                 if (info.dwExtraInfo == MagicExtraInfo)
                 {
+                    if (msg == WM_LBUTTONUP)
+                    {
+                        _waitingForInjectedLUp = false;
+                    }
                     return CallNextHookEx(_hook, nCode, wParam, lParam);
                 }
-
-                int msg = wParam.ToInt32();
 
                 if (msg == WM_LBUTTONDOWN)
                 {
                     _suppressNextPhysicalLUp = false;
+                    _waitingForInjectedLUp = false;
                     if (_blockDragEnabled)
                     {
                         _lDownActive = true;
@@ -502,6 +609,7 @@ namespace GpdTouchpadFix
                 else if (msg == WM_LBUTTONUP)
                 {
                     _lDownActive = false;
+                    _waitingForInjectedLUp = false;
                     if (_suppressNextPhysicalLUp)
                     {
                         _suppressNextPhysicalLUp = false;
@@ -536,6 +644,17 @@ namespace GpdTouchpadFix
                 }
                 else if (msg == WM_MOUSEMOVE)
                 {
+                    // Hold back any move frames until our injected L_UP has actually cleared left-button state
+                    if (_waitingForInjectedLUp)
+                    {
+                        int elapsed = unchecked(Environment.TickCount - _waitingLUpTick);
+                        if (elapsed < WaitInjectedLUpTimeoutMs)
+                        {
+                            return (IntPtr)1;
+                        }
+                        _waitingForInjectedLUp = false;
+                    }
+
                     // 1) Convert held physical middle button into smooth left-drag
                     if (_midPending)
                     {
@@ -556,9 +675,11 @@ namespace GpdTouchpadFix
                         {
                             _lDownActive = false;
                             _suppressNextPhysicalLUp = true;
+                            _waitingForInjectedLUp = true;
+                            _waitingLUpTick = Environment.TickCount;
                             _blockedCount++;
                             PostMessage(Handle, WM_APP_SEND_LUP, IntPtr.Zero, IntPtr.Zero);
-                            return (IntPtr)1; // Hold back this crossing move so L_UP arrives at click point
+                            return (IntPtr)1;
                         }
                     }
                 }
@@ -612,6 +733,15 @@ namespace GpdTouchpadFix
                     var raw = (RAWINPUT)Marshal.PtrToStructure(buf, typeof(RAWINPUT));
                     if (raw.header.dwType == RIM_TYPEMOUSE)
                     {
+                        // Ignore software-injected mouse events (hDevice == 0) so our own SendInput
+                        // never overwrites _lastActiveDeviceIsGpd!
+                        if (raw.header.hDevice == IntPtr.Zero)
+                        {
+                            return;
+                        }
+
+                        _lastRealRawTicks = Stopwatch.GetTimestamp();
+
                         bool isGpd = IsGpdDevice(raw.header.hDevice);
                         _lastActiveDeviceIsGpd = isGpd;
 
@@ -651,7 +781,6 @@ namespace GpdTouchpadFix
                     return;
                 }
 
-                // Support optional CLI flag --enable-autostart / --disable-autostart
                 foreach (string arg in args)
                 {
                     if (string.Equals(arg, "--enable-autostart", StringComparison.OrdinalIgnoreCase))
